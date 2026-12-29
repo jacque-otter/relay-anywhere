@@ -186,6 +186,20 @@
           </div>
           <div data-windows-menu></div>
         </div>
+        <div data-when="control" role="menu" aria-labelledby="pressModeLabel">
+          <div class="menu__label" id="pressModeLabel">
+            <svg class="i"><use href="#i-hand" /></svg>长按操作
+          </div>
+          <button type="button" class="menu__item" data-press-mode="pan" role="menuitemradio" aria-checked="true">
+            长按移动画面
+          </button>
+          <button type="button" class="menu__item" data-press-mode="context" role="menuitemradio" aria-checked="false">
+            长按右键
+          </button>
+          <button type="button" class="menu__item" data-press-mode="hold" role="menuitemradio" aria-checked="false">
+            按住左键并拖动
+          </button>
+        </div>
         <div class="menu__label">
           <svg class="i"><use href="#i-sparkle" /></svg>画质
         </div>

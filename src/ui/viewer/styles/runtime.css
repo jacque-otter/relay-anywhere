@@ -26,6 +26,9 @@
   background: var(--screen);
   outline-offset: -2px;
   touch-action: none;
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
 }
 .banner__text {
   white-space: normal;

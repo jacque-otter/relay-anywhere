@@ -265,11 +265,17 @@
 .pop__row b {
   font-weight: 800;
 }
+#morePop {
+  max-height: calc(100dvh - 16px);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
 .menu {
   padding: 4px;
   min-width: 140px;
 }
 .menu__item {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 8px;
