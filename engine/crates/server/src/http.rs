@@ -161,6 +161,12 @@ async fn handle_connection(mut socket: TcpStream, ctx: Arc<Context>) {
                 respond_json(&mut socket, 401, json!({ "error": "unauthorized" })).await;
                 return;
             }
+            // One-shot input has no connection to evict, so it only
+            // runs while nobody holds the lease.
+            if ctx.state.input_lease.is_held() {
+                respond_json(&mut socket, 409, json!({ "error": "busy" })).await;
+                return;
+            }
             match InputRecord::decode_batch(&request.body) {
                 Ok(records) => {
                     let mut applied = true;

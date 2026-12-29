@@ -9,6 +9,7 @@
 use crate::adapt::AdaptController;
 mod grants;
 
+use crate::input_lease::InputLease;
 use crate::keyframe_gate::KeyframeGate;
 use grants::Grant;
 use relay_engine_ports::Codec;
@@ -43,7 +44,7 @@ pub struct State {
     pub token: String,
     pub frames: broadcast::Sender<Vec<u8>>,
     pub audio_frames: broadcast::Sender<Vec<u8>>,
-    /// Clipboard notices go only to the claim owner on /stream.
+    /// Clipboard notices go only to the input holder on /stream.
     pub notices: broadcast::Sender<Vec<u8>>,
     /// Cursor shape/position messages for every /stream viewer.
     pub cursor: broadcast::Sender<Vec<u8>>,
@@ -79,7 +80,7 @@ pub struct State {
     /// without the store being keyed by anything reversible.
     grant_digests: Mutex<HashMap<String, String>>,
     grant_sequence: AtomicU64,
-    pub claim_owner: Mutex<Option<u64>>,
+    pub input_lease: InputLease,
     connection_sequence: AtomicU64,
     pub metrics_frames: AtomicU64,
     pub metrics_keyframes: AtomicU64,
@@ -131,7 +132,7 @@ impl State {
             grants: Mutex::new(HashMap::new()),
             grant_digests: Mutex::new(HashMap::new()),
             grant_sequence: AtomicU64::new(0),
-            claim_owner: Mutex::new(None),
+            input_lease: InputLease::default(),
             connection_sequence: AtomicU64::new(0),
             metrics_frames: AtomicU64::new(0),
             metrics_keyframes: AtomicU64::new(0),
