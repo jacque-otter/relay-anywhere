@@ -109,7 +109,10 @@ pub async fn handle(mut socket: TcpStream, request: Request, ctx: Arc<Context>) 
 }
 
 pub fn close_message(code: u16, reason: &'static str) -> Message {
-    Message::Close(Some(CloseFrame { code: code.into(), reason: reason.into() }))
+    Message::Close(Some(CloseFrame {
+        code: code.into(),
+        reason: reason.into(),
+    }))
 }
 
 async fn run_control(
@@ -120,7 +123,10 @@ async fn run_control(
     let state = ctx.state.clone();
     let connection = state.connection_id();
     let (mut sink, mut stream) = ws.split();
-    let Some(mut evicted) = state.input_lease.acquire(connection, access != Access::Full) else {
+    let Some(mut evicted) = state
+        .input_lease
+        .acquire(connection, access != Access::Full)
+    else {
         let _ = sink.send(close_message(CLOSE_BUSY, "busy")).await;
         return;
     };
@@ -130,7 +136,11 @@ async fn run_control(
         width: w as u16,
         height: h as u16,
     };
-    if sink.send(Message::Binary(ready.encode().into())).await.is_ok() {
+    if sink
+        .send(Message::Binary(ready.encode().into()))
+        .await
+        .is_ok()
+    {
         loop {
             let incoming = tokio::select! {
                 // Checked first, so input already queued behind a
@@ -144,11 +154,23 @@ async fn run_control(
             };
             match incoming {
                 Some(Ok(Message::Binary(data))) => {
-                    if let Ok(ClientMessage::Input { generation, sequence, record }) =
-                        ClientMessage::parse(&data)
+                    if let Ok(ClientMessage::Input {
+                        generation,
+                        sequence,
+                        record,
+                    }) = ClientMessage::parse(&data)
                     {
                         let status = match InputRecord::decode(&record) {
-                            Ok(record) => ctx.input.apply(record).await,
+                            Ok(record) => {
+                                let Some(response) = state
+                                    .input_lease
+                                    .dispatch_if_held(connection, || ctx.input.enqueue(record))
+                                else {
+                                    let _ = sink.send(close_message(CLOSE_TAKEN, "taken")).await;
+                                    break;
+                                };
+                                response.await.unwrap_or(1)
+                            }
                             Err(_) => 1,
                         };
                         let response = ServerMessage::InputResponse {
@@ -156,7 +178,11 @@ async fn run_control(
                             sequence,
                             status,
                         };
-                        if sink.send(Message::Binary(response.encode().into())).await.is_err() {
+                        if sink
+                            .send(Message::Binary(response.encode().into()))
+                            .await
+                            .is_err()
+                        {
                             break;
                         }
                     }
@@ -166,9 +192,9 @@ async fn run_control(
             }
         }
     }
-    if state.input_lease.release(connection) {
+    state.input_lease.release_with(connection, || {
         ctx.input.apply_nowait(InputRecord::ReleaseAll);
-    }
+    });
 }
 
 async fn run_audio(ws: tokio_tungstenite::WebSocketStream<TcpStream>, ctx: Arc<Context>) {

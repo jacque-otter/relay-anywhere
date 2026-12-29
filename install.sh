@@ -194,6 +194,20 @@ restart_engine() {
     $SUDO systemctl restart relay-engine
 }
 
+update_engine() {
+  [ -x "$ENGINE_DIR/relay-engine" ] || return 0
+  say "Updating the self-built engine"
+  if ! command -v cargo >/dev/null 2>&1 || ! install_engine_binary "$SCRIPT_DIR"; then
+    info "engine not updated (it needs cargo or the build failed); rerun ./install.sh --update to retry"
+    return 0
+  fi
+  if [ "$UPDATE_AUTO" -eq 1 ]; then
+    info "engine binary updated; the running engine was left untouched to avoid disconnecting a viewer"
+  else
+    restart_engine || info "engine binary updated; restart the engine to use it"
+  fi
+}
+
 # ------------------------------------------------------------ Update mode
 # Rebuild the bridge from the latest release tag, restart the service,
 # verify the health endpoint reports the new version; roll back to the
@@ -221,6 +235,11 @@ if [ "$MODE" = "update" ]; then
   LATEST_VER="${LATEST_TAG#v}"
   info "installed: $CUR_VER — latest release ($EFFECTIVE_CHANNEL channel): $LATEST_VER"
   if [ "$CUR_VER" = "$LATEST_VER" ]; then
+    if [ "$UPDATE_AUTO" -ne 1 ]; then
+      git -C "$SCRIPT_DIR" checkout --quiet "$LATEST_TAG" \
+        || die "cannot check out $LATEST_TAG to update the engine"
+      update_engine
+    fi
     info "already at the latest release; nothing to do"
     exit 0
   fi
@@ -288,16 +307,10 @@ if [ "$MODE" = "update" ]; then
     die "update to $LATEST_VER failed and was rolled back; the previous version is running"
   fi
 
-  # The engine ships in the same release. Its update is separate from
-  # the bridge's rollback: if it fails, the old engine keeps running.
-  if [ -x "$ENGINE_DIR/relay-engine" ]; then
-    say "Updating the self-built engine"
-    if command -v cargo >/dev/null 2>&1 && install_engine_binary "$SCRIPT_DIR"; then
-      restart_engine || info "engine binary updated; restart the engine to use it"
-    else
-      info "engine not updated (it needs cargo); rerun ./install.sh to retry"
-    fi
-  fi
+  # Auto-update may see the bridge as idle while a human uses the
+  # engine directly. Replace the on-disk binary but never restart it
+  # automatically; manual --update applies it to the running service.
+  update_engine
 
   say "Updated to relay-anywhere $LATEST_VER"
   info "previous build kept at $PREV_DIR"

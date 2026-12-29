@@ -32,6 +32,14 @@ export function relayReason(error: unknown): string | null {
   return null;
 }
 
+function isConnectionRefused(error: unknown): boolean {
+  return (
+    error instanceof RelayError &&
+    error.reason === "unreachable" &&
+    error.message === "Connection refused."
+  );
+}
+
 export class RelaySessionAdapter {
   private session: Session | null = null;
   /** Control session on the second engine; null when there is none. */
@@ -78,8 +86,8 @@ export class RelaySessionAdapter {
     try {
       return await connect({ url, token: readFileSync(tokenFile, "utf8").trim(), audio: false });
     } catch (error) {
-      if (relayReason(error) === "busy") throw error;
-      return null;
+      if (isConnectionRefused(error)) return null;
+      throw error;
     }
   }
 
@@ -104,16 +112,12 @@ export class RelaySessionAdapter {
 
   /** Ask the second engine whether a human took over there. The probe
    *  is an input that only releases keys this session pressed, and it
-   *  pressed none. An engine that went away has no viewers left. */
+   *  pressed none. Errors fail closed so the primary engine is not used
+   *  while ownership on the second engine is unknown. */
   private async checkSecond(): Promise<void> {
     const second = this.second;
     if (!second) return;
-    try {
-      await second.input({ type: "releaseAll" });
-    } catch (error) {
-      if (relayReason(error) === "control_taken") throw error;
-      if (second === this.second) this.second = null;
-    }
+    await second.input({ type: "releaseAll" });
   }
 
   private requireSession(): Session {

@@ -38,13 +38,17 @@ pub async fn run_stream(
     let (mut sink, mut stream) = ws.split();
     let mut evicted = None;
     if claim && access != Access::Watch {
-        evicted = state.input_lease.take(connection, access != Access::Full);
+        evicted = state
+            .input_lease
+            .take_with(connection, access != Access::Full, || {
+                // Enqueue cleanup while the lease lock prevents stale input
+                // from being queued after it.
+                ctx.input.apply_nowait(InputRecord::ReleaseAll);
+            });
         if evicted.is_none() {
             let _ = sink.send(close_message(CLOSE_BUSY, "busy")).await;
             return;
         }
-        // The previous holder may have left keys or buttons down.
-        ctx.input.apply_nowait(InputRecord::ReleaseAll);
     }
     let is_owner = evicted.is_some();
     state.adapt.lock().unwrap().register(connection);
@@ -171,12 +175,10 @@ pub async fn run_stream(
                     Some(Ok(Message::Binary(data))) => {
                         match ClientMessage::parse(&data) {
                             Ok(ClientMessage::Input { record, .. }) => {
-                                // Asked per record: input queued
-                                // behind a takeover is dropped.
-                                if state.input_lease.holds(connection) {
-                                    if let Ok(record) = InputRecord::decode(&record) {
+                                if let Ok(record) = InputRecord::decode(&record) {
+                                    let _ = state.input_lease.dispatch_if_held(connection, || {
                                         ctx.input.apply_nowait(record);
-                                    }
+                                    });
                                 }
                             }
                             Ok(ClientMessage::Ack { viewer_wait_us, .. }) => {
@@ -288,7 +290,7 @@ pub async fn run_stream(
         .lock()
         .unwrap()
         .unregister(connection, state.adapt_now_ms());
-    if state.input_lease.release(connection) {
+    state.input_lease.release_with(connection, || {
         ctx.input.apply_nowait(InputRecord::ReleaseAll);
-    }
+    });
 }
