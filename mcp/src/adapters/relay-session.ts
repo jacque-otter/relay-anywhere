@@ -7,11 +7,23 @@
 // ride the same session, which doubles as the ownership probe: after a
 // human takes control in a viewer, session calls fail with
 // `control_taken`, and this adapter surfaces that reason unchanged.
+//
+// A host may run a second engine on the same desktop: the self-built
+// one. Each engine only knows its own viewers, so while an agent holds
+// control the bridge holds the control session on both. Whichever
+// engine a human takes over from, the agent stops. Input always goes
+// through the first one.
 
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { connect, createClient, RelayError, type Session } from "screen-relay";
 import type { SessionEnv } from "../session-env.js";
 import { parseCombo } from "../hid-keys.js";
+
+/** The self-built engine beside screen-relay, if installed. */
+export interface SecondEngine {
+  url: string;
+  tokenFile: string;
+}
 
 type InputEvent = Parameters<Session["input"]>[0];
 
@@ -22,8 +34,13 @@ export function relayReason(error: unknown): string | null {
 
 export class RelaySessionAdapter {
   private session: Session | null = null;
+  /** Control session on the second engine; null when there is none. */
+  private second: Session | null = null;
 
-  constructor(private readonly sessions: SessionEnv) {}
+  constructor(
+    private readonly sessions: SessionEnv,
+    private readonly secondEngine: SecondEngine,
+  ) {}
 
   get connected(): boolean {
     return this.session !== null;
@@ -42,25 +59,60 @@ export class RelaySessionAdapter {
       return { width: this.session.surface.width, height: this.session.surface.height };
     }
     const creds = await this.engineCreds();
-    this.session = await connect({ ...creds, audio: false });
-    return { width: this.session.surface.width, height: this.session.surface.height };
+    const session = await connect({ ...creds, audio: false });
+    try {
+      this.second = await this.openSecond(creds.url);
+    } catch (error) {
+      session.close();
+      throw error;
+    }
+    this.session = session;
+    return { width: session.surface.width, height: session.surface.height };
   }
 
-  closeControl(): void {
-    if (this.session) {
-      try {
-        this.session.close();
-      } catch {
-        // Closing a session the engine already ended is not an error.
-      }
-      this.session = null;
+  /** Hold the second engine too. Only `busy` (a human is there) stops
+   *  the agent; an engine that is absent or down has no viewers. */
+  private async openSecond(firstUrl: string): Promise<Session | null> {
+    const { url, tokenFile } = this.secondEngine;
+    if (!existsSync(tokenFile) || new URL(url).origin === new URL(firstUrl).origin) return null;
+    try {
+      return await connect({ url, token: readFileSync(tokenFile, "utf8").trim(), audio: false });
+    } catch (error) {
+      if (relayReason(error) === "busy") throw error;
+      return null;
     }
   }
 
-  /** Drop a session the engine has taken away, without throwing. */
+  closeControl(): void {
+    for (const session of [this.session, this.second]) {
+      try {
+        session?.close();
+      } catch {
+        // Closing a session the engine already ended is not an error.
+      }
+    }
+    this.session = null;
+    this.second = null;
+  }
+
+  /** A human took over on either engine: let go of both. */
   private dropIfTaken(session: Session, error: unknown): void {
     if (session === this.session && relayReason(error) === "control_taken") {
-      this.session = null;
+      this.closeControl();
+    }
+  }
+
+  /** Ask the second engine whether a human took over there. The probe
+   *  is an input that only releases keys this session pressed, and it
+   *  pressed none. An engine that went away has no viewers left. */
+  private async checkSecond(): Promise<void> {
+    const second = this.second;
+    if (!second) return;
+    try {
+      await second.input({ type: "releaseAll" });
+    } catch (error) {
+      if (relayReason(error) === "control_taken") throw error;
+      if (second === this.second) this.second = null;
     }
   }
 
@@ -75,6 +127,7 @@ export class RelaySessionAdapter {
   async screenshot(): Promise<Uint8Array> {
     const session = this.requireSession();
     try {
+      await this.checkSecond();
       const png = await session.screenshot();
       if (session !== this.session) throw new RelayError("disconnected", "Control session changed during capture");
       return png;
@@ -99,6 +152,7 @@ export class RelaySessionAdapter {
     const session = this.requireSession();
     try {
       for (const event of events) {
+        await this.checkSecond();
         await session.input(event);
       }
     } catch (error) {
@@ -141,6 +195,7 @@ export class RelaySessionAdapter {
       // The engine caps a batch at 256 events; chunk long text.
       for (let i = 0; i < events.length; i += 200) {
         for (const event of events.slice(i, i + 200)) {
+          await this.checkSecond();
           await session.input(event);
         }
       }

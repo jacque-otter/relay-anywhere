@@ -2,6 +2,7 @@
 // Every knob has a default that matches a standard host install.
 
 import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
 
 const require = createRequire(import.meta.url);
 
@@ -16,6 +17,10 @@ export interface BridgeConfig {
   agentBrowserBin: string;
   /** screen-relay executable name or path (used for session discovery only). */
   screenRelayBin: string;
+  /** Address of the self-built engine that shares the desktop. */
+  engineUrl: string;
+  /** Its session token file. No file means no such engine on this host. */
+  engineTokenFile: string;
   /** Per-call timeout for adapter subprocesses, milliseconds. */
   adapterTimeoutMs: number;
 }
@@ -51,6 +56,11 @@ export function loadConfig(): BridgeConfig {
     agentDesktopBin: process.env.AGENT_DESKTOP_BIN ?? defaultAgentDesktopBin(),
     agentBrowserBin: process.env.AGENT_BROWSER_BIN ?? defaultAgentBrowserBin(),
     screenRelayBin: process.env.SCREEN_RELAY_BIN ?? "screen-relay",
+    engineUrl: process.env.RELAY_ENGINE_URL ?? "http://127.0.0.1:8091",
+    // install.sh puts the engine next to the bridge.
+    engineTokenFile:
+      process.env.RELAY_ENGINE_TOKEN_FILE ??
+      fileURLToPath(new URL("../../engine/engine-token", import.meta.url)),
     adapterTimeoutMs: envInt("RELAY_MCP_ADAPTER_TIMEOUT_MS", 30_000),
   };
 }

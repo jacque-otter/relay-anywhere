@@ -180,6 +180,20 @@ bridge_busy() {
   return 0
 }
 
+# Build the self-built engine from a source tree and put the binary in
+# place. A failed build leaves the installed binary untouched.
+install_engine_binary() {
+  ( cd "$1/engine" && cargo build --release -p relay-engine-server ) &&
+    $SUDO mkdir -p "$ENGINE_DIR" &&
+    $SUDO install -m 0755 "$1/engine/target/release/relay-engine" "$ENGINE_DIR/relay-engine"
+}
+
+# A running engine keeps the old binary until it is restarted.
+restart_engine() {
+  command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet relay-engine &&
+    $SUDO systemctl restart relay-engine
+}
+
 # ------------------------------------------------------------ Update mode
 # Rebuild the bridge from the latest release tag, restart the service,
 # verify the health endpoint reports the new version; roll back to the
@@ -272,6 +286,17 @@ if [ "$MODE" = "update" ]; then
     $SUDO mv "$PREV_DIR" "$BRIDGE_DIR"
     restart_bridge
     die "update to $LATEST_VER failed and was rolled back; the previous version is running"
+  fi
+
+  # The engine ships in the same release. Its update is separate from
+  # the bridge's rollback: if it fails, the old engine keeps running.
+  if [ -x "$ENGINE_DIR/relay-engine" ]; then
+    say "Updating the self-built engine"
+    if command -v cargo >/dev/null 2>&1 && install_engine_binary "$SCRIPT_DIR"; then
+      restart_engine || info "engine binary updated; restart the engine to use it"
+    else
+      info "engine not updated (it needs cargo); rerun ./install.sh to retry"
+    fi
   fi
 
   say "Updated to relay-anywhere $LATEST_VER"
@@ -376,9 +401,7 @@ if [ "$ENGINE" -eq 1 ]; then
   say "Building the self-built engine"
   command -v cargo >/dev/null 2>&1 \
     || die "cargo not found (the engine is a Rust workspace; install Rust or rerun with --no-engine)"
-  ( cd "$SRC_DIR/engine" && cargo build --release -p relay-engine-server )
-  $SUDO mkdir -p "$ENGINE_DIR"
-  $SUDO install -m 0755 "$SRC_DIR/engine/target/release/relay-engine" "$ENGINE_DIR/relay-engine"
+  install_engine_binary "$SRC_DIR" || die "engine build failed"
   $SUDO install -m 0644 "$SRC_DIR/engine/config.example.toml" "$ENGINE_DIR/config.example.toml"
   # Provision the live config once; an existing engine.toml is the
   # operator's and is never overwritten.
@@ -398,6 +421,7 @@ if [ "$ENGINE" -eq 1 ]; then
 
   say "Starting the self-built engine"
   if curl -fsS "http://${ENGINE_ADDR}/health" >/dev/null 2>&1; then
+    restart_engine || true
     info "engine already running at $ENGINE_ADDR"
   elif command -v systemctl >/dev/null 2>&1 && systemctl is-system-running >/dev/null 2>&1; then
     $SUDO tee "/etc/systemd/system/relay-engine.service" >/dev/null <<EOF
