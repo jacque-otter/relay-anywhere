@@ -53,6 +53,11 @@ no password changes, no kicking people offline.
 
 ## What else it does
 
+- **Configurable presses** — once in control, open **More → Press behavior**.
+  Long presses pan the view by default. Pick **Long press to right-click**
+  for a right-click after half a second, or **Hold left button and drag**
+  for an immediate press that lasts until you lift. Use it to hold a game
+  button or drag a selection. Adding a second finger releases the button.
 - **File transfer** — both directions between you and the host,
   no cloud-drive detour.
 - **Clipboard images** — copy an image on one side, paste it on the other.

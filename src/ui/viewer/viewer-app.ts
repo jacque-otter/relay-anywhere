@@ -304,6 +304,18 @@ export class ViewerApp extends HTMLElement {
   }
 
   private bind(): void {
+    const pressModes = all<HTMLButtonElement>(this, '[data-press-mode]');
+    for (const button of pressModes) {
+      button.addEventListener('click', () => {
+        const mode = button.dataset.pressMode;
+        if (mode !== 'pan' && mode !== 'context' && mode !== 'hold') return;
+        this.stage.setPressMode(mode);
+        for (const item of pressModes) item.setAttribute('aria-checked', String(item === button));
+        const popover = find(this, '#morePop');
+        if (popover.matches(':popover-open')) popover.hidePopover();
+        this.stage.focusStage();
+      });
+    }
     for (const item of all<HTMLElement>(this, '[data-enhance-tier]')) {
       item.addEventListener('click', () => {
         const tier = item.dataset.enhanceTier;
@@ -339,7 +351,10 @@ export class ViewerApp extends HTMLElement {
     this.stageEl.addEventListener('keydown', ballOnOperate, { signal });
     find(this, '.deck').addEventListener('pointerdown', ballOnOperate, { signal });
     for (const popover of all(this, '[popover]')) popover.addEventListener('toggle', this.wake);
-    window.addEventListener('blur', () => this.releaseInput(), { signal });
+    window.addEventListener('blur', () => this.stage.resetPointers(true), { signal });
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) this.stage.resetPointers(true);
+    }, { signal });
     window.addEventListener(
       'pagehide',
       (event) => {

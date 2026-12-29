@@ -3,6 +3,10 @@
 import type { Dictionary } from '../translate.js';
 
 const dictionary: Dictionary = {
+  '长按操作': 'Gedrückt halten',
+  '长按移动画面': 'Ansicht verschieben',
+  '长按右键': 'Rechtsklick nach langem Drücken',
+  '按住左键并拖动': 'Linke Taste halten und ziehen',
   // Portal chrome
   '会话总数': 'Sitzungen gesamt',
   '个会话': 'Sitzungen',

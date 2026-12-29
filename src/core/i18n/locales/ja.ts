@@ -3,6 +3,10 @@
 import type { Dictionary } from '../translate.js';
 
 const dictionary: Dictionary = {
+  '长按操作': '長押しの動作',
+  '长按移动画面': '長押しで画面を移動',
+  '长按右键': '長押しで右クリック',
+  '按住左键并拖动': '左ボタンを押したままドラッグ',
   // Portal chrome
   '会话总数': 'セッション総数',
   '个会话': 'セッション',

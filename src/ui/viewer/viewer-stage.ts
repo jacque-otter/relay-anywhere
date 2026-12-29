@@ -38,14 +38,12 @@ export interface Gesture {
 }
 
 const BUTTONS: Record<number, 1 | 2 | 3 | undefined> = { 0: 1, 1: 2, 2: 3 };
+type PressMode = 'pan' | 'context' | 'hold';
 
-/** A press is classified before it reaches the remote: a quick release
- * is a click (emitted as a down/up pair), early movement past the slop
- * is a remote drag (the down fires at the press point), and a press
- * held still this long becomes a local view pan instead — no remote
- * events at all. The window also covers the two-finger case: a second
- * finger landing inside it turns the gesture into pinch-zoom or scroll. */
+/** Pan and context modes defer taps to leave room for a second finger.
+ * Hold mode sends down immediately, including for stationary presses. */
 const PRESS_CLASSIFY_MS = 300;
+const CONTEXT_PRESS_MS = 500;
 const PRESS_SLOP_PX = 10;
 const PINCH_SLOP_PX = 10;
 const PINCH_RATIO_SLOP = 0.12;
@@ -65,8 +63,31 @@ export class ViewerStage extends HTMLElement {
   }
 
   set canInput(on: boolean) {
+    if (on !== this.inputEnabled) this.resetPointers();
     this.inputEnabled = on;
     this.cursor.setEnabled(on);
+  }
+
+  private pressMode: PressMode = 'pan';
+
+  setPressMode(mode: PressMode): void {
+    if (mode === this.pressMode) return;
+    this.resetPointers();
+    this.pressMode = mode;
+  }
+
+  /** A timer or a held button must not outlive its controlling gesture. */
+  resetPointers(releaseAll = false): void {
+    const held = this.downTouchId !== -1 || this.downMouseId !== -1;
+    this.downTouchId = -1;
+    this.downMouseId = -1;
+    this.dropPendingTouch();
+    this.dropPendingMouse();
+    this.touches.clear();
+    this.twoFingerMode = 'none';
+    this.endScroll();
+    if (this.panning) this.endPan();
+    if (releaseAll || held) this.onCancel?.();
   }
 
   get rotated90(): boolean {
@@ -131,7 +152,7 @@ export class ViewerStage extends HTMLElement {
     startedInCanvas: boolean;
     timer: number;
   } | null = null;
-  private mouseDownSent = false;
+  private downMouseId = -1;
   private pressedCtrlKeys = new Set<string>();
   private readonly panHint = document.createElement('div');
   private readonly zoomHud = document.createElement('div');
@@ -166,8 +187,7 @@ export class ViewerStage extends HTMLElement {
   }
 
   disconnectedCallback(): void {
-    this.dropPendingTouch();
-    this.dropPendingMouse();
+    this.resetPointers();
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
     this.cursor.detach();
@@ -249,14 +269,17 @@ export class ViewerStage extends HTMLElement {
           event.clientY,
           c.getBoundingClientRect(),
         );
-        // Single touch: classify the press first (see PRESS_CLASSIFY_MS).
         const id = event.pointerId;
+        if (startedInCanvas && this.canInput && this.pressMode === 'hold') {
+          this.pressRemote('touch', id, event.clientX, event.clientY);
+          return;
+        }
         const timer = window.setTimeout(() => {
           if (this.pendingTouch?.id !== id) return;
           const pending = this.pendingTouch;
           this.pendingTouch = null;
           this.expirePress('touch', id, pending.x, pending.y, pending.startedInCanvas);
-        }, PRESS_CLASSIFY_MS);
+        }, this.pressDelay(startedInCanvas));
         this.pendingTouch = {
           id,
           startX: event.clientX,
@@ -279,12 +302,17 @@ export class ViewerStage extends HTMLElement {
         if (!startedInCanvas && !this.panEnabled) return;
         // Left button goes through the same classification as touch.
         const id = event.pointerId;
+        if (startedInCanvas && this.canInput && this.pressMode === 'hold') {
+          event.preventDefault();
+          this.pressRemote('mouse', id, event.clientX, event.clientY);
+          return;
+        }
         const timer = window.setTimeout(() => {
           if (this.pendingMouse?.id !== id) return;
           const pending = this.pendingMouse;
           this.pendingMouse = null;
           this.expirePress('mouse', id, pending.x, pending.y, pending.startedInCanvas);
-        }, PRESS_CLASSIFY_MS);
+        }, this.pressDelay(startedInCanvas));
         this.pendingMouse = {
           id,
           startX: event.clientX,
@@ -349,8 +377,9 @@ export class ViewerStage extends HTMLElement {
       if (event.pointerType === 'touch') {
         if (this.touchEnd(event, true)) return;
         if (!this.canInput) return;
-        const pos = this.coords(event, this.hasCapturedPointer(event.pointerId));
+        const pos = this.coords(event, true);
         if (pos) this.onGesture?.({ kind: 'up', button: 1, ...pos, origin: 'virtual', discrete: true });
+        else this.onCancel?.();
         return;
       }
       if (!this.canInput && !this.panEnabled) return;
@@ -366,37 +395,46 @@ export class ViewerStage extends HTMLElement {
           if (this.zoom === MIN_ZOOM || !this.canInput) this.noteTap(event.clientX, event.clientY);
           return;
         }
-        if (this.mouseDownSent) this.mouseDownSent = false;
+        if (this.downMouseId !== event.pointerId) return;
+        this.downMouseId = -1;
       }
       if (!this.canInput) return;
-      const pos = this.coords(event, this.hasCapturedPointer(event.pointerId));
       const button = BUTTONS[event.button];
-      if (!pos || !button) return;
+      if (!button) return;
+      const pos = this.coords(event, true);
+      if (!pos) return this.onCancel?.();
       this.onGesture?.({ kind: 'up', button, ...pos, origin: 'real', discrete: true });
     });
-    this.addEventListener('pointercancel', (event) => {
+    const cancelPointer = (event: PointerEvent) => {
       if (this.panning && event.pointerId === this.panId) {
         this.endPan();
         this.touches.delete(event.pointerId);
         if (this.touches.size === 0) this.twoFingerMode = 'none';
         return;
       }
-      this.dropPendingMouse();
       if (event.pointerType === 'touch') {
         if (!this.touchEnd(event, false)) this.onCancel?.();
         return;
       }
+      this.dropPendingMouse();
+      this.downMouseId = -1;
       this.onCancel?.();
+    };
+    this.addEventListener('pointercancel', cancelPointer);
+    this.addEventListener('lostpointercapture', (event) => {
+      // Normal pointerup also releases capture. Only cancel live contacts.
+      const id = event.pointerId;
+      if (event.target !== this) return;
+      if (
+        this.touches.has(id) ||
+        this.downMouseId === id ||
+        this.pendingMouse?.id === id ||
+        this.panId === id
+      ) cancelPointer(event);
     });
     c.addEventListener('blur', () => {
       this.pressedCtrlKeys.clear();
-      this.dropPendingTouch();
-      this.dropPendingMouse();
-      this.touches.clear();
-      this.twoFingerMode = 'none';
-      this.endScroll();
-      if (this.panning) this.endPan();
-      this.onCancel?.();
+      this.resetPointers(true);
     });
     this.addEventListener('dblclick', (event) => {
       if ((event.target as Element | null)?.closest?.('.zoom-hud')) return;
@@ -523,17 +561,7 @@ export class ViewerStage extends HTMLElement {
       ) {
         this.dropPendingTouch();
         if (this.canInput && pending.startedInCanvas) {
-          const pos = this.coords({ clientX: pending.startX, clientY: pending.startY }, true);
-          if (pos) {
-            this.downTouchId = event.pointerId;
-            this.onGesture?.({
-              kind: 'down',
-              button: 1,
-              ...pos,
-              origin: 'virtual',
-              discrete: true,
-            });
-          }
+          this.pressRemote('touch', event.pointerId, pending.startX, pending.startY);
         }
       }
       return true;
@@ -557,11 +585,7 @@ export class ViewerStage extends HTMLElement {
       return true;
     this.dropPendingMouse();
     if (this.canInput && pending.startedInCanvas) {
-      const pos = this.coords({ clientX: pending.startX, clientY: pending.startY }, true);
-      if (pos) {
-        this.mouseDownSent = true;
-        this.onGesture?.({ kind: 'down', button: 1, ...pos, origin: 'real', discrete: true });
-      }
+      this.pressRemote('mouse', event.pointerId, pending.startX, pending.startY);
     }
     return false;
   }
@@ -572,10 +596,12 @@ export class ViewerStage extends HTMLElement {
     this.pendingMouse = null;
   }
 
-  /** The classification window expired with the press held still: pan
-   * the local view when panning is on; if the session state changed
-   * mid-press and panning is off, fall back to a plain remote press so
-   * the gesture is never swallowed silently. */
+  private pressDelay(inside: boolean): number {
+    return inside && this.canInput && this.pressMode === 'context'
+      ? CONTEXT_PRESS_MS
+      : PRESS_CLASSIFY_MS;
+  }
+
   private expirePress(
     source: 'touch' | 'mouse',
     id: number,
@@ -583,15 +609,23 @@ export class ViewerStage extends HTMLElement {
     y: number,
     startedInCanvas: boolean,
   ): void {
-    if (this.panEnabled) {
-      this.enterPan(id, x, y);
+    if (this.canInput && startedInCanvas && this.pressMode === 'context') {
+      const pos = this.coords({ clientX: x, clientY: y }, true);
+      if (!pos) return;
+      const origin = source === 'touch' ? 'virtual' : 'real';
+      this.onGesture?.({ kind: 'down', button: 3, ...pos, origin, discrete: true });
+      this.onGesture?.({ kind: 'up', button: 3, ...pos, origin, discrete: true });
       return;
     }
-    if (!this.canInput || !startedInCanvas) return;
+    if (this.panEnabled) this.enterPan(id, x, y);
+    else if (this.canInput && startedInCanvas) this.pressRemote(source, id, x, y);
+  }
+
+  private pressRemote(source: 'touch' | 'mouse', id: number, x: number, y: number): void {
     const pos = this.coords({ clientX: x, clientY: y }, true);
     if (!pos) return;
     if (source === 'touch') this.downTouchId = id;
-    else this.mouseDownSent = true;
+    else this.downMouseId = id;
     this.onGesture?.({
       kind: 'down',
       button: 1,
@@ -801,7 +835,7 @@ export class ViewerStage extends HTMLElement {
    * viewport's orientation flips and the old offset is meaningless.
    * Unlike resetPan there is no glide — the new geometry applies now. */
   resetView(): void {
-    if (this.panning) this.endPan();
+    this.resetPointers();
     this.zoom = MIN_ZOOM;
     this.panOffset = { x: 0, y: 0 };
     this.canvas.style.transition = '';
@@ -830,7 +864,7 @@ export class ViewerStage extends HTMLElement {
    * the event was fully consumed as a touch gesture. With emitTap, a quick
    * tap whose deferred down never fired still emits its down/up pair. */
   private touchEnd(event: PointerEvent, emitTap: boolean): boolean {
-    if (event.pointerType !== 'touch' || !this.touches.delete(event.pointerId)) return false;
+    if (!this.touches.delete(event.pointerId)) return true;
     if (this.twoFingerMode !== 'none') {
       if (this.touches.size === 0) {
         if (this.twoFingerMode === 'scroll') this.endScroll();
@@ -852,7 +886,9 @@ export class ViewerStage extends HTMLElement {
       }
       return true;
     }
-    if (this.downTouchId === event.pointerId) this.downTouchId = -1;
+    // A completed context click has no matching left button to release.
+    if (this.downTouchId !== event.pointerId) return true;
+    this.downTouchId = -1;
     return false;
   }
 
