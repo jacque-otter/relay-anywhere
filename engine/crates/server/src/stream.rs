@@ -14,8 +14,10 @@
 //! showing nothing.
 
 use crate::http::Context;
+use crate::input_lease::{CLOSE_BUSY, CLOSE_TAKEN};
 use crate::send_queue::{FrameOutcome, Outbound, Pacer, SendQueue};
 use crate::state::Access;
+use crate::ws::close_message;
 use futures_util::{SinkExt, StreamExt};
 use relay_engine_protocol::{ClientMessage, InputRecord};
 use std::sync::atomic::Ordering;
@@ -33,19 +35,23 @@ pub async fn run_stream(
 ) {
     let state = ctx.state.clone();
     let connection = state.connection_id();
-    let is_owner = if claim && access != Access::Watch {
-        let mut owner = state.claim_owner.lock().unwrap();
-        if owner.is_none() {
-            *owner = Some(connection);
-            true
-        } else {
-            false
-        }
-    } else {
-        false
-    };
-    state.adapt.lock().unwrap().register(connection);
     let (mut sink, mut stream) = ws.split();
+    let mut evicted = None;
+    if claim && access != Access::Watch {
+        evicted = state
+            .input_lease
+            .take_with(connection, access != Access::Full, || {
+                // Enqueue cleanup while the lease lock prevents stale input
+                // from being queued after it.
+                ctx.input.apply_nowait(InputRecord::ReleaseAll);
+            });
+        if evicted.is_none() {
+            let _ = sink.send(close_message(CLOSE_BUSY, "busy")).await;
+            return;
+        }
+    }
+    let is_owner = evicted.is_some();
+    state.adapt.lock().unwrap().register(connection);
     let queue = SendQueue::new();
 
     // Send task: sole owner of the socket sink. Paces frame bytes,
@@ -129,6 +135,7 @@ pub async fn run_stream(
                 }
             }
         }
+        sink
     });
 
     // First paint from the cached keyframe, then a fresh keyframe
@@ -145,8 +152,20 @@ pub async fn run_stream(
     let mut frames = state.frames.subscribe();
     let mut notices = state.notices.subscribe();
     let mut cursor = state.cursor.subscribe();
+    let mut taken = false;
     loop {
         tokio::select! {
+            _ = async {
+                match evicted.as_mut() {
+                    Some(evicted) => {
+                        let _ = evicted.await;
+                    }
+                    None => std::future::pending().await,
+                }
+            } => {
+                taken = true;
+                break;
+            }
             // Send task died (socket write failed): the connection
             // is over even if the read half has not noticed yet.
             // Ending here releases the claim and the adapt vote.
@@ -156,10 +175,10 @@ pub async fn run_stream(
                     Some(Ok(Message::Binary(data))) => {
                         match ClientMessage::parse(&data) {
                             Ok(ClientMessage::Input { record, .. }) => {
-                                if is_owner {
-                                    if let Ok(record) = InputRecord::decode(&record) {
+                                if let Ok(record) = InputRecord::decode(&record) {
+                                    let _ = state.input_lease.dispatch_if_held(connection, || {
                                         ctx.input.apply_nowait(record);
-                                    }
+                                    });
                                 }
                             }
                             Ok(ClientMessage::Ack { viewer_wait_us, .. }) => {
@@ -255,17 +274,23 @@ pub async fn run_stream(
         }
     }
     queue.close();
+    if taken {
+        // The send task hands its sink back once the queue closes;
+        // a viewer too slow to drain it is cut off instead.
+        let farewell = async {
+            if let Ok(mut sink) = (&mut send_task).await {
+                let _ = sink.send(close_message(CLOSE_TAKEN, "taken")).await;
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(1), farewell).await;
+    }
     send_task.abort();
     state
         .adapt
         .lock()
         .unwrap()
         .unregister(connection, state.adapt_now_ms());
-    if is_owner {
-        let mut owner = state.claim_owner.lock().unwrap();
-        if *owner == Some(connection) {
-            *owner = None;
-        }
+    state.input_lease.release_with(connection, || {
         ctx.input.apply_nowait(InputRecord::ReleaseAll);
-    }
+    });
 }

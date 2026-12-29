@@ -21,13 +21,11 @@ pub struct InputHandle {
 }
 
 impl InputHandle {
-    /// Apply a record and wait for its wire status.
-    pub async fn apply(&self, record: InputRecord) -> u8 {
+    /// Enqueue a record and return its eventual wire status.
+    pub fn enqueue(&self, record: InputRecord) -> tokio::sync::oneshot::Receiver<u8> {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        if self.commands.send((record, Some(tx))).is_err() {
-            return 1;
-        }
-        rx.await.unwrap_or(1)
+        let _ = self.commands.send((record, Some(tx)));
+        rx
     }
 
     /// Apply without waiting (stream-channel input, release-all).

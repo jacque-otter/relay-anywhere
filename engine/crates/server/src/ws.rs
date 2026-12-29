@@ -1,5 +1,6 @@
 //! WebSocket channels: /stream (video + input for the claim owner),
 //! /control (request/response input), /audio (extension channel).
+//! /stream and /control share one input lease (input_lease).
 //!
 //! /stream sending runs in its own task behind a latest-wins queue
 //! (send_queue): a slow viewer drops stale deltas instead of
@@ -12,6 +13,7 @@
 //! subprotocol is "nsl1".
 
 use crate::http::Context;
+use crate::input_lease::{CLOSE_BUSY, CLOSE_TAKEN};
 use crate::request::{respond_json, Request};
 use crate::state::Access;
 use base64::Engine as _;
@@ -23,7 +25,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
-use tokio_tungstenite::tungstenite::protocol::{Message, Role};
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message, Role};
 use tokio_tungstenite::WebSocketStream;
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -88,7 +90,7 @@ pub async fn handle(mut socket: TcpStream, request: Request, ctx: Arc<Context>) 
             if access == Access::Watch {
                 return;
             }
-            run_control(ws, ctx).await;
+            run_control(ws, ctx, access).await;
         }
         "/audio" => {
             if !ctx.audio_enabled {
@@ -106,45 +108,93 @@ pub async fn handle(mut socket: TcpStream, request: Request, ctx: Arc<Context>) 
     }
 }
 
+pub fn close_message(code: u16, reason: &'static str) -> Message {
+    Message::Close(Some(CloseFrame {
+        code: code.into(),
+        reason: reason.into(),
+    }))
+}
 
-async fn run_control(ws: tokio_tungstenite::WebSocketStream<TcpStream>, ctx: Arc<Context>) {
+async fn run_control(
+    ws: tokio_tungstenite::WebSocketStream<TcpStream>,
+    ctx: Arc<Context>,
+    access: Access,
+) {
     let state = ctx.state.clone();
+    let connection = state.connection_id();
     let (mut sink, mut stream) = ws.split();
+    let Some(mut evicted) = state
+        .input_lease
+        .acquire(connection, access != Access::Full)
+    else {
+        let _ = sink.send(close_message(CLOSE_BUSY, "busy")).await;
+        return;
+    };
     let (w, h) = *state.geometry.lock().unwrap();
     let ready = ServerMessage::ControlReady {
         generation: state.generation.load(Ordering::Relaxed),
         width: w as u16,
         height: h as u16,
     };
-    if sink.send(Message::Binary(ready.encode().into())).await.is_err() {
-        return;
-    }
-    while let Some(incoming) = stream.next().await {
-        match incoming {
-            Ok(Message::Binary(data)) => {
-                if let Ok(ClientMessage::Input { generation, sequence, record }) =
-                    ClientMessage::parse(&data)
-                {
-                    let status = match InputRecord::decode(&record) {
-                        Ok(record) => ctx.input.apply(record).await,
-                        Err(_) => 1,
-                    };
-                    let response = ServerMessage::InputResponse {
+    if sink
+        .send(Message::Binary(ready.encode().into()))
+        .await
+        .is_ok()
+    {
+        loop {
+            let incoming = tokio::select! {
+                // Checked first, so input already queued behind a
+                // takeover is dropped instead of applied.
+                biased;
+                _ = &mut evicted => {
+                    let _ = sink.send(close_message(CLOSE_TAKEN, "taken")).await;
+                    break;
+                }
+                incoming = stream.next() => incoming,
+            };
+            match incoming {
+                Some(Ok(Message::Binary(data))) => {
+                    if let Ok(ClientMessage::Input {
                         generation,
                         sequence,
-                        status,
-                    };
-                    if sink.send(Message::Binary(response.encode().into())).await.is_err() {
-                        return;
+                        record,
+                    }) = ClientMessage::parse(&data)
+                    {
+                        let status = match InputRecord::decode(&record) {
+                            Ok(record) => {
+                                let Some(response) = state
+                                    .input_lease
+                                    .dispatch_if_held(connection, || ctx.input.enqueue(record))
+                                else {
+                                    let _ = sink.send(close_message(CLOSE_TAKEN, "taken")).await;
+                                    break;
+                                };
+                                response.await.unwrap_or(1)
+                            }
+                            Err(_) => 1,
+                        };
+                        let response = ServerMessage::InputResponse {
+                            generation,
+                            sequence,
+                            status,
+                        };
+                        if sink
+                            .send(Message::Binary(response.encode().into()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
                 }
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                Some(Ok(_)) => {}
             }
-            Ok(Message::Close(_)) => break,
-            Ok(_) => {}
-            Err(_) => break,
         }
     }
-    ctx.input.apply_nowait(InputRecord::ReleaseAll);
+    state.input_lease.release_with(connection, || {
+        ctx.input.apply_nowait(InputRecord::ReleaseAll);
+    });
 }
 
 async fn run_audio(ws: tokio_tungstenite::WebSocketStream<TcpStream>, ctx: Arc<Context>) {

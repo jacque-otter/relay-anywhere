@@ -84,7 +84,7 @@ async function main(): Promise<void> {
     browser: new AgentBrowserAdapter(config.agentBrowserBin, sessions, config.adapterTimeoutMs, config.stateDir),
     marks: new MarksAdapter(config.stateDir),
     stateDir: config.stateDir,
-    relay: new RelaySessionAdapter(sessions),
+    relay: new RelaySessionAdapter(sessions, { url: config.engineUrl, tokenFile: config.engineTokenFile }),
     gate: null as unknown as ControlGate,
     sessions,
     updates: new UpdateChecker(config.stateDir),
